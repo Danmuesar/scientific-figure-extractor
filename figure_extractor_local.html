@@ -162,6 +162,12 @@
       white-space: nowrap;
     }
 
+    .access-note {
+      grid-column: 1 / -1;
+      color: var(--muted);
+      font-size: 0.72rem;
+    }
+
     .drop-area {
       margin-top: 1rem;
       border: 1px dashed var(--border-hi);
@@ -1205,14 +1211,6 @@
                     placeholder="Email for checkout"
                     aria-label="Checkout email"
                   />
-                  <input
-                    className="key-input"
-                    type="password"
-                    value={apiKey}
-                    onChange={(event) => setApiKey(event.target.value.trim())}
-                    placeholder="API key for higher limits"
-                    aria-label="API key"
-                  />
                   <div className="usage-pill">
                     {usage
                       ? usage.monthly_page_limit === null
@@ -1221,6 +1219,9 @@
                       : "Checking usage"}
                   </div>
                   <button className="btn primary" onClick={startCheckout}>Upgrade</button>
+                  <div className="access-note">
+                    Enter your email to pay. Your access key is added automatically after payment.
+                  </div>
                 </div>
               </div>
             )}
