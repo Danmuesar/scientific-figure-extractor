@@ -168,6 +168,12 @@
       font-size: 0.72rem;
     }
 
+    .access-message {
+      grid-column: 1 / -1;
+      color: var(--accent);
+      font-size: 0.78rem;
+    }
+
     .drop-area {
       margin-top: 1rem;
       border: 1px dashed var(--border-hi);
@@ -736,6 +742,8 @@
       const [apiKey, setApiKey] = useState(() => localStorage.getItem("figureExtractorApiKey") || "");
       const [billingEmail, setBillingEmail] = useState(() => localStorage.getItem("figureExtractorBillingEmail") || "");
       const [usage, setUsage] = useState(null);
+      const [checkoutBusy, setCheckoutBusy] = useState(false);
+      const [checkoutMessage, setCheckoutMessage] = useState("");
       const [dragging, setDragging] = useState(false);
       const [processing, setProcessing] = useState(false);
       const [batchName, setBatchName] = useState("");
@@ -937,11 +945,13 @@
       }, [apiKey, updateJob]);
 
       const startCheckout = async () => {
+        setCheckoutMessage("");
         try {
           if (!billingEmail.trim()) {
-            setError("Enter your email address to continue to checkout.");
+            setCheckoutMessage("Enter your email address first.");
             return;
           }
+          setCheckoutBusy(true);
           const response = await fetch(`${API}/billing/create-checkout-session`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -956,7 +966,9 @@
           localStorage.setItem("figureExtractorBillingEmail", billingEmail.trim());
           window.location.href = data.checkout_url;
         } catch (err) {
-          setError(err?.message || "Checkout is not available yet.");
+          setCheckoutMessage(err?.message || "Checkout is not available yet.");
+        } finally {
+          setCheckoutBusy(false);
         }
       };
 
@@ -1218,10 +1230,13 @@
                         : `Free plan: ${usage.remaining_pages} pages left this month`
                       : "Checking plan"}
                   </div>
-                  <button className="btn primary" onClick={startCheckout}>Upgrade plan</button>
+                  <button className="btn primary" onClick={startCheckout} disabled={checkoutBusy}>
+                    {checkoutBusy ? "Opening checkout..." : "Upgrade plan"}
+                  </button>
                   <div className="access-note">
                     Enter your email to pay. After payment, your upgraded access starts automatically.
                   </div>
+                  {checkoutMessage && <div className="access-message">{checkoutMessage}</div>}
                 </div>
               </div>
             )}
