@@ -130,6 +130,38 @@
       max-width: 720px;
     }
 
+    .access-panel {
+      margin-top: 1rem;
+      display: grid;
+      grid-template-columns: minmax(180px, 1fr) auto auto;
+      gap: 0.75rem;
+      align-items: center;
+    }
+
+    .key-input {
+      width: 100%;
+      min-width: 0;
+      border: 1px solid var(--border-hi);
+      border-radius: 4px;
+      background: #101010;
+      color: var(--text);
+      padding: 0.58rem 0.75rem;
+      font-size: 0.72rem;
+      outline: none;
+    }
+
+    .key-input:focus {
+      border-color: var(--accent);
+    }
+
+    .usage-pill {
+      color: var(--muted);
+      font-size: 0.68rem;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      white-space: nowrap;
+    }
+
     .drop-area {
       margin-top: 1rem;
       border: 1px dashed var(--border-hi);
@@ -675,6 +707,10 @@
         grid-template-columns: 1fr;
       }
 
+      .access-panel {
+        grid-template-columns: 1fr;
+      }
+
       .toolbar-right {
         margin-left: 0;
       }
@@ -691,6 +727,9 @@
 
     function App() {
       const [apiOk, setApiOk] = useState(null);
+      const [apiKey, setApiKey] = useState(() => localStorage.getItem("figureExtractorApiKey") || "");
+      const [billingEmail, setBillingEmail] = useState(() => localStorage.getItem("figureExtractorBillingEmail") || "");
+      const [usage, setUsage] = useState(null);
       const [dragging, setDragging] = useState(false);
       const [processing, setProcessing] = useState(false);
       const [batchName, setBatchName] = useState("");
@@ -741,6 +780,23 @@
           }
         }
       }, [clearOfflineTimer, markApiOfflineSoon]);
+
+      const fetchUsage = useCallback(async (key = apiKey) => {
+        try {
+          const headers = key ? { "X-API-Key": key } : {};
+          const response = await fetch(`${API}/usage`, { headers });
+          if (response.ok) {
+            setUsage(await response.json());
+          }
+        } catch (err) {
+          // Usage is nice to have; extraction errors are shown in the job list.
+        }
+      }, [apiKey]);
+
+      useEffect(() => {
+        localStorage.setItem("figureExtractorApiKey", apiKey);
+        fetchUsage(apiKey);
+      }, [apiKey, fetchUsage]);
 
       useEffect(() => {
         pingApi();
@@ -818,6 +874,9 @@
           };
 
           xhr.open("POST", `${API}/extract`);
+          if (apiKey) {
+            xhr.setRequestHeader("X-API-Key", apiKey);
+          }
           xhr.responseType = "blob";
 
           xhr.upload.onprogress = (event) => {
@@ -869,7 +928,31 @@
 
           xhr.send(form);
         });
-      }, [updateJob]);
+      }, [apiKey, updateJob]);
+
+      const startCheckout = async () => {
+        try {
+          if (!billingEmail.trim()) {
+            setError("Enter your email address to continue to checkout.");
+            return;
+          }
+          const response = await fetch(`${API}/billing/create-checkout-session`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              email: billingEmail.trim(),
+            }),
+          });
+          const data = await response.json();
+          if (!response.ok) {
+            throw new Error(data.detail || "Checkout is not available yet.");
+          }
+          localStorage.setItem("figureExtractorBillingEmail", billingEmail.trim());
+          window.location.href = data.checkout_url;
+        } catch (err) {
+          setError(err?.message || "Checkout is not available yet.");
+        }
+      };
 
       const copyZipEntries = async (sourceZip, targetZip, folderName) => {
         const entries = [];
@@ -980,6 +1063,7 @@
               0,
               previewSlotsRemaining - parsedFigures.filter((figure) => figure.url).length
             );
+            fetchUsage();
             setFigures((current) => [...current, ...parsedFigures]);
             const previewedCount = parsedFigures.filter((figure) => figure.url).length;
             updateJob(job.id, {
@@ -1111,6 +1195,32 @@
                 <div className="intro-copy">
                   Upload papers, reports, or theses to pull out figure images and captions in a clean downloadable set.
                   Best results come from documents with clear figure layouts and readable captions.
+                </div>
+                <div className="access-panel">
+                  <input
+                    className="key-input"
+                    type="email"
+                    value={billingEmail}
+                    onChange={(event) => setBillingEmail(event.target.value)}
+                    placeholder="Email for checkout"
+                    aria-label="Checkout email"
+                  />
+                  <input
+                    className="key-input"
+                    type="password"
+                    value={apiKey}
+                    onChange={(event) => setApiKey(event.target.value.trim())}
+                    placeholder="API key for higher limits"
+                    aria-label="API key"
+                  />
+                  <div className="usage-pill">
+                    {usage
+                      ? usage.monthly_page_limit === null
+                        ? `${usage.used_pages} pages used`
+                        : `${usage.remaining_pages}/${usage.monthly_page_limit} pages left`
+                      : "Checking usage"}
+                  </div>
+                  <button className="btn primary" onClick={startCheckout}>Upgrade</button>
                 </div>
               </div>
             )}

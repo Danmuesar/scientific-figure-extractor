@@ -1,16 +1,22 @@
 import io
 import json
+import os
+import secrets
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from typing import List
 
 import fitz
 from starlette.background import BackgroundTask
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 
 params = {
     "min_shape_area": 10,
@@ -43,11 +49,123 @@ BASE_DIR = Path(__file__).resolve().parent
 FRONTEND_FILE = BASE_DIR / "figure_extractor_local.html"
 REPORT_IMAGE_PREVIEW_LIMIT = 50
 UPLOAD_CHUNK_SIZE = 1024 * 1024
+DEFAULT_ANON_MONTHLY_PAGE_LIMIT = int(os.getenv("ANON_MONTHLY_PAGE_LIMIT", "25"))
+USAGE_STORE_PATH = Path(os.getenv("USAGE_STORE_PATH", str(BASE_DIR / "usage_store.json")))
+PAID_ACCOUNTS_PATH = Path(os.getenv("PAID_ACCOUNTS_PATH", str(BASE_DIR / "paid_accounts.json")))
+MASTER_API_KEY = os.getenv("MASTER_API_KEY", "")
+PAYSTACK_SECRET_KEY = os.getenv("PAYSTACK_SECRET_KEY", "")
+PAYSTACK_PLAN_CODE = os.getenv("PAYSTACK_PLAN_CODE", "")
+PAID_MONTHLY_PAGE_LIMIT = int(os.getenv("PAID_MONTHLY_PAGE_LIMIT", "500"))
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "")
+usage_lock = Lock()
 
 
 def is_caption(text: str) -> bool:
     normalized = text.strip().lower()
     return normalized.startswith(("figure", "fig.", "fig ", "plate"))
+
+
+def current_usage_month() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m")
+
+
+def load_usage_store() -> dict:
+    if not USAGE_STORE_PATH.exists():
+        return {}
+    try:
+        return json.loads(USAGE_STORE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_usage_store(store: dict) -> None:
+    USAGE_STORE_PATH.write_text(json.dumps(store, ensure_ascii=True, indent=2), encoding="utf-8")
+
+
+def load_paid_accounts() -> dict:
+    if not PAID_ACCOUNTS_PATH.exists():
+        return {}
+    try:
+        return json.loads(PAID_ACCOUNTS_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_paid_accounts(accounts: dict) -> None:
+    PAID_ACCOUNTS_PATH.write_text(json.dumps(accounts, ensure_ascii=True, indent=2), encoding="utf-8")
+
+
+def configured_api_keys() -> dict:
+    keys = {}
+    raw = os.getenv("API_KEYS", "").strip()
+    if not raw:
+        return keys
+    for item in raw.split(","):
+        if not item.strip():
+            continue
+        key, _, limit = item.partition("=")
+        key = key.strip()
+        if key:
+            keys[key] = int(limit.strip() or "0") or None
+    return keys
+
+
+def get_client_id(request: Request, api_key: str | None) -> str:
+    if api_key:
+        return f"key:{api_key}"
+    forwarded_for = request.headers.get("x-forwarded-for", "")
+    ip = forwarded_for.split(",")[0].strip() if forwarded_for else (request.client.host if request.client else "unknown")
+    return f"anon:{ip}"
+
+
+def get_monthly_limit(api_key: str | None) -> int | None:
+    if api_key and MASTER_API_KEY and api_key == MASTER_API_KEY:
+        return None
+    keys = configured_api_keys()
+    if api_key:
+        if api_key in keys:
+            return keys[api_key]
+        account = load_paid_accounts().get(api_key)
+        if account and account.get("active", True):
+            return int(account.get("monthly_page_limit", PAID_MONTHLY_PAGE_LIMIT))
+        if api_key not in keys:
+            raise HTTPException(status_code=401, detail="Invalid API key.")
+    return DEFAULT_ANON_MONTHLY_PAGE_LIMIT
+
+
+def get_usage(client_id: str) -> int:
+    month = current_usage_month()
+    with usage_lock:
+        store = load_usage_store()
+        return int(store.get(month, {}).get(client_id, 0))
+
+
+def ensure_usage_available(client_id: str, monthly_limit: int | None, pages: int) -> None:
+    if monthly_limit is None:
+        return
+    used = get_usage(client_id)
+    if used + pages > monthly_limit:
+        raise HTTPException(
+            status_code=402,
+            detail=f"Monthly page limit exceeded. Used {used}/{monthly_limit}; this PDF has {pages} pages.",
+        )
+
+
+def record_usage(client_id: str, pages: int) -> None:
+    month = current_usage_month()
+    with usage_lock:
+        store = load_usage_store()
+        month_usage = store.setdefault(month, {})
+        month_usage[client_id] = int(month_usage.get(client_id, 0)) + pages
+        save_usage_store(store)
+
+
+def count_pdf_pages(pdf_path: Path) -> int:
+    doc = fitz.open(pdf_path)
+    try:
+        return doc.page_count
+    finally:
+        doc.close()
 
 
 def merge_rectangles(rects: List[fitz.Rect]) -> fitz.Rect:
@@ -520,6 +638,102 @@ def healthcheck():
     return {"status": "ok"}
 
 
+@app.get("/usage")
+def usage(request: Request, x_api_key: str | None = Header(default=None)):
+    monthly_limit = get_monthly_limit(x_api_key)
+    client_id = get_client_id(request, x_api_key)
+    used = get_usage(client_id)
+    return {
+        "used_pages": used,
+        "monthly_page_limit": monthly_limit,
+        "remaining_pages": None if monthly_limit is None else max(0, monthly_limit - used),
+        "authenticated": bool(x_api_key),
+    }
+
+
+@app.post("/billing/create-checkout-session")
+async def create_checkout_session(request: Request):
+    if not PAYSTACK_SECRET_KEY or not PAYSTACK_PLAN_CODE:
+        raise HTTPException(status_code=503, detail="Paystack checkout is not configured.")
+
+    body = await request.json()
+    email = str(body.get("email", "")).strip()
+    if not email or "@" not in email:
+        raise HTTPException(status_code=400, detail="Enter a valid email address to continue.")
+    base_url = PUBLIC_BASE_URL or str(request.base_url).rstrip("/")
+    payload = json.dumps({
+        "email": email,
+        "plan": PAYSTACK_PLAN_CODE,
+        "callback_url": f"{base_url}/billing/callback",
+        "metadata": {"product": "scientific-figure-extractor"},
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.paystack.co/transaction/initialize",
+        data=payload,
+        headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=502, detail="Could not reach Paystack. Please try again.") from exc
+    if not result.get("status") or not result.get("data", {}).get("authorization_url"):
+        raise HTTPException(status_code=502, detail="Paystack could not start checkout.")
+    return {"checkout_url": result["data"]["authorization_url"]}
+
+
+@app.get("/billing/callback")
+def billing_callback(reference: str | None = None):
+    if not reference or not PAYSTACK_SECRET_KEY:
+        return RedirectResponse("/")
+
+    verify_req = urllib.request.Request(
+        f"https://api.paystack.co/transaction/verify/{urllib.parse.quote(reference, safe='')}",
+        headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(verify_req, timeout=20) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+        return HTMLResponse("<h2>Payment verification failed</h2><p>Please contact support.</p>", status_code=502)
+
+    transaction = result.get("data", {})
+    if not result.get("status") or transaction.get("status") != "success":
+        return HTMLResponse("<h2>Payment was not completed</h2><p>No access key was issued.</p>", status_code=402)
+
+    with usage_lock:
+        accounts = load_paid_accounts()
+        existing_key = next(
+            (key for key, account in accounts.items() if account.get("reference") == reference),
+            None,
+        )
+        api_key = existing_key or secrets.token_urlsafe(24)
+        if not existing_key:
+            accounts[api_key] = {
+                "email": transaction.get("customer", {}).get("email", ""),
+                "reference": reference,
+                "monthly_page_limit": PAID_MONTHLY_PAGE_LIMIT,
+                "active": True,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            save_paid_accounts(accounts)
+
+    key_for_js = json.dumps(api_key)
+    return HTMLResponse(f"""
+        <!doctype html><html><body>
+        <h2>Payment confirmed</h2>
+        <p>Your paid access is being activated.</p>
+        <script>
+          localStorage.setItem('figureExtractorApiKey', {key_for_js});
+          window.location.replace('/');
+        </script>
+        <p>If you are not redirected, <a href='/'>return to the app</a>.</p>
+        </body></html>
+    """)
+
+
 @app.get("/")
 def index():
     if not FRONTEND_FILE.exists():
@@ -528,7 +742,11 @@ def index():
 
 
 @app.post("/extract")
-async def extract(file: UploadFile = File(...)):
+async def extract(
+    request: Request,
+    file: UploadFile = File(...),
+    x_api_key: str | None = Header(default=None),
+):
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Please upload a PDF file.")
 
@@ -540,8 +758,13 @@ async def extract(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="Uploaded PDF was empty.")
 
     try:
+        monthly_limit = get_monthly_limit(x_api_key)
+        client_id = get_client_id(request, x_api_key)
+        page_count = count_pdf_pages(pdf_path)
+        ensure_usage_available(client_id, monthly_limit, page_count)
         figures = extract_figures_from_path(pdf_path)
         build_zip_to_path(pdf_path, zip_path, figures, file.filename)
+        record_usage(client_id, page_count)
     except HTTPException:
         cleanup_paths(pdf_path, zip_path)
         raise

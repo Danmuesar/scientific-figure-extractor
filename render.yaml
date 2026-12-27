@@ -5,3 +5,12 @@ services:
     plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn api:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: PAYSTACK_SECRET_KEY
+        sync: false
+      - key: PAYSTACK_PLAN_CODE
+        sync: false
+      - key: PAID_MONTHLY_PAGE_LIMIT
+        value: "500"
+      - key: PUBLIC_BASE_URL
+        value: https://scientific-figure-extractor.onrender.com

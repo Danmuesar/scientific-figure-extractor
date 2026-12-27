@@ -5,6 +5,8 @@ venv/
 .env
 .env.*
 *.log
+usage_store.json
+paid_accounts.json
 
 # Large local test files and artifacts
 *.pdf
