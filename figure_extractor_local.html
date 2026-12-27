@@ -1214,13 +1214,13 @@
                   <div className="usage-pill">
                     {usage
                       ? usage.monthly_page_limit === null
-                        ? `${usage.used_pages} pages used`
-                        : `${usage.remaining_pages}/${usage.monthly_page_limit} pages left`
-                      : "Checking usage"}
+                        ? "Unlimited access"
+                        : `Free plan: ${usage.remaining_pages} pages left this month`
+                      : "Checking plan"}
                   </div>
-                  <button className="btn primary" onClick={startCheckout}>Upgrade</button>
+                  <button className="btn primary" onClick={startCheckout}>Upgrade plan</button>
                   <div className="access-note">
-                    Enter your email to pay. Your access key is added automatically after payment.
+                    Enter your email to pay. After payment, your upgraded access starts automatically.
                   </div>
                 </div>
               </div>
